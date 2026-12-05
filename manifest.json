@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "True Dark",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Whole-page dark mode that actually darkens the whole page: iframes, dialogs, popovers, shadow DOM. Images stay normal.",
   "minimum_chrome_version": "121",
   "permissions": ["storage", "activeTab", "scripting"],

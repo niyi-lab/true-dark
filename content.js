@@ -47,6 +47,7 @@
   // Verdicts are only remembered for real sites, and never from incognito.
   const CACHEABLE = !VIEWER && !!(location.hostname || location.protocol === 'file:') && !(chrome.extension && chrome.extension.inIncognitoContext);
   const STYLE_ID = 'true-dark-style';
+  const PHOTO_ATTR = 'data-true-dark-photo';
   const INVERT = 'invert(1) hue-rotate(180deg)';
   const CACHE_TTL = 14 * 24 * 60 * 60 * 1000;
   const DEFAULTS = {
@@ -155,7 +156,15 @@
     if (!own && !media) return '';
     const L = ['@media screen {'];
     if (own && IS_TOP) L.push(':root { scrollbar-color: #707070 #1c1c1c; }', 'body { scrollbar-color: #8f8f8f #e3e3e3; }');
-    if (media) L.push(`${mediaSelectors()} { filter: ${INVERT} !important; }`);
+    if (media) {
+      L.push(`${mediaSelectors()} { filter: ${INVERT} !important; }`);
+      if (!settings.invertImages) {
+        // A box painted with a background photo is restored as a whole, text and all, so white text
+        // on the photo stays white. Pictures inside it are already restored with it: don't flip them back.
+        L.push(`[${PHOTO_ATTR}] { filter: ${INVERT} !important; }`);
+        L.push(`[${PHOTO_ATTR}] :is(${mediaSelectors()}) { filter: none !important; }`);
+      }
+    }
     if (own) {
       L.push(`:fullscreen:not(img, video, canvas, embed, object), :modal, :popover-open { filter: ${pageFilter()} !important; }`);
       L.push(':is(img, video, canvas, embed, object):fullscreen { filter: none !important; }');
@@ -309,6 +318,7 @@
     for (const el of list) {
       if (!el.isConnected || done.has(el)) continue;
       scanTree(el);
+      scanPhotos(el);
       const all = el.querySelectorAll('*');
       for (let i = 0; i < all.length; i++) done.add(all[i]);
     }
@@ -318,6 +328,169 @@
     scanning = true;
     const html = doc.documentElement;
     if (html) { observeTree(html); scanTree(html); }
+  }
+
+  /* ---------- background photos ----------
+   * A photo painted with CSS (background-image on a box or its ::before/::after) is not an <img>, so the
+   * media rule misses it and it shows as a negative. Boxes that are clearly a photo get PHOTO_ATTR, which
+   * restores the box as a whole: re-inverting only the picture would leave white text on it inverted
+   * to black, unreadable on the restored photo. A filter also makes the box a stacking context and the
+   * containing block of fixed children, so a box is skipped if it holds fixed/sticky children or would
+   * cover something that sat on top of it (an overlay header), checked by hit-testing once visible.
+   * Skipped as well: tiling patterns, icons and sprites (small), SVG art, page-sized wrappers, and boxes
+   * that already carry a filter of their own. */
+
+  const PHOTO_SKIP = new Set(['html', 'head', 'body', 'img', 'video', 'canvas', 'svg', 'iframe', 'frame', 'embed', 'object',
+    'picture', 'audio', 'script', 'style', 'link', 'meta', 'noscript', 'template', 'input', 'select', 'textarea', 'option']);
+  const PHOTO_MIN_W = 100, PHOTO_MIN_H = 60, PHOTO_MIN_IMG = 64, PHOTO_MAX_DESC = 600;
+  const photoKey = new WeakMap();          // element -> background it was judged on
+  const photoImgs = new Map();             // url -> Promise<{w,h}|null>
+  const photoCovers = new WeakSet();       // restoring it would cover an overlay: leave it alone
+  const photoQueue = new Set();
+  let photoTimer = 0, photoObs = null, photoAttrObs = null, photoIO = null;
+  let photosWere = false;
+  const photosWanted = () => state.effective && !settings.invertImages && !VIEWER;
+
+  function bgUrls(bgImage) {
+    if (!bgImage || bgImage === 'none' || !bgImage.includes('url(')) return [];
+    const out = [];
+    for (const m of bgImage.matchAll(/url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*?))\s*\)/g)) {
+      const u = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1').trim();
+      if (!u || /^data:image\/svg/i.test(u) || /\.svgz?(?:[?#]|$)/i.test(u)) continue;
+      out.push(u);
+    }
+    return out;
+  }
+  function imgSize(url) {
+    if (photoImgs.has(url)) return photoImgs.get(url);
+    if (photoImgs.size > 400) photoImgs.clear();
+    const p = new Promise(resolve => {
+      const im = new Image();
+      const t = setTimeout(() => resolve(null), 8000);
+      im.onload = () => { clearTimeout(t); resolve({ w: im.naturalWidth, h: im.naturalHeight }); };
+      im.onerror = () => { clearTimeout(t); resolve(null); };
+      im.src = url;
+    });
+    photoImgs.set(url, p);
+    return p;
+  }
+  // The backgrounds that could be a photo: the box's own, then its ::before/::after.
+  function photoLayers(el) {
+    const layers = [];
+    for (const pseudo of [null, '::before', '::after']) {
+      const cs = getComputedStyle(el, pseudo);
+      if (pseudo && (cs.content === 'none' || cs.content === 'normal' || cs.display === 'none')) continue;
+      const urls = bgUrls(cs.backgroundImage);
+      if (urls.length) layers.push({ urls, repeat: cs.backgroundRepeat, size: cs.backgroundSize });
+    }
+    return layers;
+  }
+  function unmarkPhoto(el) {
+    if (!el.hasAttribute(PHOTO_ATTR)) return;
+    el.removeAttribute(PHOTO_ATTR);
+    // Photos inside it were skipped because of it: give them their own chance.
+    for (const d of el.querySelectorAll('*')) { photoKey.delete(d); queuePhoto(d); }
+  }
+  const photoAncestor = el => { const p = el.parentElement; return p && p.closest(`[${PHOTO_ATTR}]`); };
+
+  async function judgePhoto(el) {
+    if (!el.isConnected || !(el instanceof HTMLElement) || PHOTO_SKIP.has(el.localName) || photoCovers.has(el)) return;
+    const marked = el.hasAttribute(PHOTO_ATTR);
+    const layers = photoLayers(el);
+    if (!layers.length) { photoKey.delete(el); if (marked) unmarkPhoto(el); return; }
+    const r = el.getBoundingClientRect();
+    // Judged once per background and rough size (a box measured before layout gets another look).
+    const key = JSON.stringify(layers) + `|${Math.round(r.width / 40)}x${Math.round(r.height / 40)}`;
+    if (photoKey.get(el) === key) return;
+    photoKey.set(el, key);
+    const cs = getComputedStyle(el);
+    const reject = () => { if (marked) unmarkPhoto(el); };
+    if (!marked && cs.filter !== 'none') return reject();                         // the page's own filter would be lost
+    if (r.width < PHOTO_MIN_W || r.height < PHOTO_MIN_H) return reject();        // icon, sprite, bullet
+    if (r.height > innerHeight * 1.5 + 1) return reject();                       // page wrapper or texture, not a picture
+    if (photoAncestor(el)) return reject();                                      // already restored with its parent
+    const desc = el.getElementsByTagName('*');
+    if (desc.length > PHOTO_MAX_DESC) return reject();
+    for (let i = 0; i < desc.length; i++) {
+      const pos = getComputedStyle(desc[i]).position;
+      if (pos === 'fixed' || pos === 'sticky') return reject();
+    }
+    let photo = false;
+    for (const L of layers) {
+      const tiles = !/no-repeat/.test(L.repeat) && !/cover|contain/.test(L.size);
+      for (const u of L.urls) {
+        const sz = await imgSize(u);
+        if (!sz || sz.w < PHOTO_MIN_IMG || sz.h < PHOTO_MIN_IMG) continue;
+        if (tiles && (sz.w < r.width * 0.5 || sz.h < r.height * 0.5)) continue;  // a small tile repeated: a pattern
+        photo = true; break;
+      }
+      if (photo) break;
+    }
+    if (!el.isConnected || photoKey.get(el) !== key) return;                     // changed while the image loaded
+    if (!photo) return reject();
+    if (marked || photoAncestor(el)) return;
+    el.setAttribute(PHOTO_ATTR, '');
+    for (const d of el.querySelectorAll(`[${PHOTO_ATTR}]`)) d.removeAttribute(PHOTO_ATTR);   // one restore is enough
+    if (!photoIO) photoIO = new IntersectionObserver(onPhotoVisible);
+    photoIO.observe(el);
+  }
+
+  // Once a restored box is on screen, make sure its new stacking context didn't put it above something
+  // that used to be drawn on top of it. If it did, give that photo up: a negative beats a hidden header.
+  function onPhotoVisible(entries) {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      const el = e.target;
+      photoIO.unobserve(el);
+      if (!el.hasAttribute(PHOTO_ATTR) || !photosWanted()) continue;
+      const r = el.getBoundingClientRect();
+      const x0 = Math.max(r.left, 0), x1 = Math.min(r.right, innerWidth), y0 = Math.max(r.top, 0), y1 = Math.min(r.bottom, innerHeight);
+      if (x1 - x0 < 2 || y1 - y0 < 2) continue;
+      const pts = [];
+      for (let i = 0; i < 5; i++) for (let j = 0; j < 4; j++) pts.push([x0 + (i + 0.5) / 5 * (x1 - x0), y0 + (j + 0.5) / 4 * (y1 - y0)]);
+      el.removeAttribute(PHOTO_ATTR);
+      const before = pts.map(([x, y]) => doc.elementFromPoint(x, y));
+      el.setAttribute(PHOTO_ATTR, '');
+      const covers = pts.some(([x, y], k) => {
+        const b = before[k];
+        if (!b || b === el || el.contains(b) || b.contains(el)) return false;
+        const a = doc.elementFromPoint(x, y);
+        return a !== b && (a === el || el.contains(a));
+      });
+      if (covers) { el.removeAttribute(PHOTO_ATTR); photoCovers.add(el); }
+    }
+  }
+
+  function queuePhoto(el) {
+    if (el.nodeType !== 1) return;
+    photoQueue.add(el);
+    if (!photoTimer) photoTimer = setTimeout(flushPhotos, 150);
+  }
+  function flushPhotos() {
+    photoTimer = 0;
+    if (!photosWanted()) { photoQueue.clear(); return; }
+    const t0 = performance.now();
+    for (const el of photoQueue) {
+      photoQueue.delete(el);
+      try { judgePhoto(el).catch(() => {}); } catch { /* ignore */ }
+      if (performance.now() - t0 > 12) { photoTimer = setTimeout(flushPhotos, 30); return; }   // stay off the main thread's back
+    }
+  }
+  function scanPhotos(root) {
+    if (!photosWanted() || !root) return;
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) queuePhoto(all[i]);
+    if (root.nodeType === 1) queuePhoto(root);
+  }
+  function scanAllPhotos() {
+    if (!photosWanted() || !doc.documentElement) return;
+    scanPhotos(doc.documentElement);
+    for (const ref of shadowRefs) { const sr = ref.deref(); if (sr) scanPhotos(sr); }
+    if (!photoAttrObs) {
+      // Carousels and lazy loaders swap backgrounds by class or inline style: look at just those boxes again.
+      photoAttrObs = new MutationObserver(recs => { for (const r of recs) queuePhoto(r.target); });
+      photoAttrObs.observe(doc, { attributes: true, subtree: true, attributeFilter: ['class', 'style', 'data-bg', 'data-src', 'data-background'] });
+    }
   }
 
   /* ---------- decide + render ---------- */
@@ -343,6 +516,9 @@
     applyInline();
     applySheets();
     scheduleVerify(60);
+    const wanted = photosWanted();
+    if (wanted && !photosWere && domReady) scanAllPhotos();
+    photosWere = wanted;
     if (changed || !reported) { reported = true; report(); }
   }
 
@@ -595,9 +771,11 @@
     if (styleEl && styleEl.isConnected && html.lastElementChild !== styleEl && canReinsert()) html.appendChild(styleEl);
     firstDetect();
     if (scanning) scanTree(html);
+    scanAllPhotos();
     const afterLoad = () => {
       scheduleDetect(1200, true);
       if (!IS_TOP && !parentKnown) hello();
+      scanAllPhotos();   // sizes and lazy backgrounds settle around load
       for (const t of [1000, 2500, 5000, 15000]) setTimeout(() => {
         ensureAdopted();
         if (scanning && doc.documentElement) scanTree(doc.documentElement);

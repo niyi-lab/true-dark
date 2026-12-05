@@ -61,6 +61,13 @@ neutralise it.
   open or closed (closed roots of custom elements are found through
   `chrome.dom.openOrClosedShadowRoot`). They never appear in the DOM; a
   `<style>` element is only used if adoption fails.
+- **Background photos.** A photo drawn with CSS (`background-image` on a box
+  or its `::before`/`::after`) gets a `data-true-dark-photo` mark that
+  restores the whole box, text included, so white text on a hero photo stays
+  white. Tiling patterns, icons, SVG art, page-sized wrappers, boxes with their
+  own filter and boxes holding fixed or sticky children are left inverted, and
+  a box whose restore would cover an overlay (such as a header drawn on top of
+  it) is given up once it is on screen.
 - **Per-frame logic.** Each frame measures its own lightness and asks its
   parent frame, over a private message channel between the two content
   scripts, whether the parent's output is inverted. It applies its own
@@ -94,9 +101,12 @@ neutralise it.
 - Monochrome icon images (`<img src="icon.svg">` drawn in black) are restored
   like any image, so they can be dark on a dark background. Inline `<svg>`
   icons are fine.
-- CSS background images (except on empty elements with an inline style) stay
-  inverted, like the rest of the page, so a background photo looks like a
-  negative.
+- A background photo is restored together with everything on it, so a light
+  card sitting on a photo keeps its light colours. Photos inside boxes with
+  fixed or sticky children, or under an overlay that the restore would cover,
+  stay inverted (a negative beats a hidden header). Background photos that are
+  SVG files, or small tiles repeated as a pattern, are treated as art and stay
+  inverted.
 - With custom sliders, the very first frame of a page can show the default
   look for a moment before your settings load.
 - A dark page with a *small* light panel is left alone (majority rule); a
